@@ -28,6 +28,8 @@ public enum MessageType: UInt8, Sendable, CaseIterable {
 public struct MessageHeader: Equatable, Sendable {
     public static let size = 8
     public static let maxPayloadLength: UInt32 = 64 * 1024 * 1024
+    /// Longest valid v1 control payload: HELLO's 38-byte fixed part + maximal string (§3.1.2).
+    public static let maxControlPayloadLength: UInt32 = 38 + UInt32(UInt16.max)
 
     public var type: UInt8
     /// Reserved; sent as zero, tolerated (but kept for logging) when read.

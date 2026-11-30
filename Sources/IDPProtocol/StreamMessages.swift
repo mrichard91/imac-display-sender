@@ -60,6 +60,7 @@ public struct StreamStart: Equatable, Sendable {
 /// access unit so the encoder's output can be written without copying it.
 public struct FrameHeader: Equatable, Sendable {
     public static let size = 12
+    public static let framedPrefixSize = MessageHeader.size + size
     public static let flagKeyframe: UInt8 = 1 << 0
 
     public var ptsUs: UInt64
@@ -87,11 +88,38 @@ public struct FrameHeader: Equatable, Sendable {
     /// Message header + this frame header (20 bytes). Send the access unit
     /// right after it to form one FRAME message.
     public func messagePrefix(accessUnitLength: Int) -> Data {
-        var writer = ByteWriter(capacity: MessageHeader.size + Self.size)
+        var writer = ByteWriter(capacity: Self.framedPrefixSize)
         MessageHeader(type: MessageType.frame.rawValue, length: UInt32(Self.size + accessUnitLength))
             .write(to: &writer)
         write(to: &writer)
         return writer.data
+    }
+
+    /// Writes the 20-byte MessageHeader + FrameHeader directly into the start
+    /// of `buffer`, avoiding a separate prefix allocation and second socket write.
+    public func writeFramedPrefix(into buffer: UnsafeMutableRawBufferPointer, accessUnitLength: Int) {
+        precondition(buffer.count >= Self.framedPrefixSize)
+        let length = UInt32(Self.size + accessUnitLength)
+        buffer[0] = MessageType.frame.rawValue
+        buffer[1] = 0
+        buffer[2] = 0
+        buffer[3] = 0
+        buffer[4] = UInt8(truncatingIfNeeded: length >> 24)
+        buffer[5] = UInt8(truncatingIfNeeded: length >> 16)
+        buffer[6] = UInt8(truncatingIfNeeded: length >> 8)
+        buffer[7] = UInt8(truncatingIfNeeded: length)
+        buffer[8] = UInt8(truncatingIfNeeded: ptsUs >> 56)
+        buffer[9] = UInt8(truncatingIfNeeded: ptsUs >> 48)
+        buffer[10] = UInt8(truncatingIfNeeded: ptsUs >> 40)
+        buffer[11] = UInt8(truncatingIfNeeded: ptsUs >> 32)
+        buffer[12] = UInt8(truncatingIfNeeded: ptsUs >> 24)
+        buffer[13] = UInt8(truncatingIfNeeded: ptsUs >> 16)
+        buffer[14] = UInt8(truncatingIfNeeded: ptsUs >> 8)
+        buffer[15] = UInt8(truncatingIfNeeded: ptsUs)
+        buffer[16] = flags
+        buffer[17] = 0
+        buffer[18] = 0
+        buffer[19] = 0
     }
 }
 

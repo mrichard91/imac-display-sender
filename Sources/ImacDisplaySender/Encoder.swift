@@ -19,7 +19,8 @@ enum EncoderError: LocalizedError {
 /// (PROTOCOL §6.2, PLAN S4): real-time, no reordering, keyframes only on
 /// request, VPS/SPS/PPS in-band on every keyframe.
 final class Encoder: @unchecked Sendable {
-    typealias Output = (FrameHeader, Data) -> Void
+    /// Emits a complete framed FRAME packet (20-byte header + Annex-B AU).
+    typealias Output = (Data) -> Void
     /// Called once per frame submitted with `forceKeyframe`, after its output
     /// (if any) went to `Output`: true if it came out as a keyframe, false if
     /// it failed, was dropped or came out as a delta frame.
@@ -30,6 +31,8 @@ final class Encoder: @unchecked Sendable {
     private let onOutput: Output
     private let onForcedKeyframe: ForcedKeyframeOutcome
     private let state = Locked(State())
+    /// Serializes `VTCompressionSessionEncodeFrame` with `VTCompressionSessionInvalidate`.
+    private let sessionLock = NSLock()
 
     private struct State {
         var lastPtsUs: UInt64?
@@ -37,7 +40,7 @@ final class Encoder: @unchecked Sendable {
         var invalidated = false
     }
 
-    init(size: PixelSize, bitrateKbps: UInt32, onOutput: @escaping Output,
+    init(size: PixelSize, bitrateKbps: UInt32, expectedFps: Int = 60, onOutput: @escaping Output,
          onForcedKeyframe: @escaping ForcedKeyframeOutcome) throws {
         let specification: [CFString: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
@@ -61,7 +64,7 @@ final class Encoder: @unchecked Sendable {
         // TCP never loses data, so periodic keyframes are pure cost (§6.4).
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, Int32.max)
         set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 0)
-        set(kVTCompressionPropertyKey_ExpectedFrameRate, 60)
+        set(kVTCompressionPropertyKey_ExpectedFrameRate, max(24, min(120, expectedFps)))
         set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true)
         set(kVTCompressionPropertyKey_MaxFrameDelayCount, 0)
         setBitrate(kbps: bitrateKbps)
@@ -86,16 +89,19 @@ final class Encoder: @unchecked Sendable {
 
     /// Encodes `imageBuffer` stamped `presentationTime` (host clock).
     func encode(_ imageBuffer: CVImageBuffer, presentationTime: CMTime, forceKeyframe: Bool) {
+        let properties: CFDictionary? = forceKeyframe
+            ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+            : nil
+        sessionLock.lock()
         let shouldEncode = state.withLock { state -> Bool in
             guard !state.invalidated else { return false }
             state.inFlight += 1
             return true
         }
-        guard shouldEncode else { return }
-
-        let properties: CFDictionary? = forceKeyframe
-            ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
-            : nil
+        guard shouldEncode else {
+            sessionLock.unlock()
+            return
+        }
         let status = VTCompressionSessionEncodeFrame(
             session, imageBuffer: imageBuffer,
             presentationTimeStamp: presentationTime,
@@ -103,6 +109,7 @@ final class Encoder: @unchecked Sendable {
         ) { [weak self] status, _, encoded in
             self?.handleOutput(status: status, sampleBuffer: encoded, forced: forceKeyframe)
         }
+        sessionLock.unlock()
         if status != noErr {
             state.withLock { $0.inFlight -= 1 }
             Log.error(.vt, "encode failed: \(status)")
@@ -116,12 +123,15 @@ final class Encoder: @unchecked Sendable {
     }
 
     func invalidate() {
+        sessionLock.lock()
         let first = state.withLock { state -> Bool in
             defer { state.invalidated = true }
             return !state.invalidated
         }
-        guard first else { return }
-        VTCompressionSessionInvalidate(session)
+        if first {
+            VTCompressionSessionInvalidate(session)
+        }
+        sessionLock.unlock()
     }
 
     // MARK: Output
@@ -140,9 +150,9 @@ final class Encoder: @unchecked Sendable {
             return
         }
         do {
-            let (accessUnit, isKeyframe) = try Self.accessUnit(from: sampleBuffer)
             let ptsUs = monotonicPts(for: sampleBuffer)
-            onOutput(FrameHeader(ptsUs: ptsUs, isKeyframe: isKeyframe), accessUnit)
+            let (packet, isKeyframe) = try Self.framedPacket(from: sampleBuffer, ptsUs: ptsUs)
+            onOutput(packet)
             deliveredKeyframe = isKeyframe
         } catch {
             Log.error(.vt, "could not convert encoder output to Annex-B: \(error)")
@@ -153,8 +163,11 @@ final class Encoder: @unchecked Sendable {
     /// With reordering off it always does; if not, nudge it rather than drop
     /// an encoded frame, which would corrupt the picture (§8).
     private func monotonicPts(for sampleBuffer: CMSampleBuffer) -> UInt64 {
-        let seconds = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-        let captured = seconds.isFinite && seconds > 0 ? UInt64(seconds * 1_000_000) : Monotonic.microseconds()
+        let cmPts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let scaled = CMTimeConvertScale(cmPts, timescale: 1_000_000, method: .default)
+        let captured = scaled.flags.contains(.valid) && scaled.value > 0
+            ? UInt64(scaled.value)
+            : Monotonic.microseconds()
         return state.withLock { state in
             var pts = captured
             if let last = state.lastPtsUs, pts <= last {
@@ -166,12 +179,10 @@ final class Encoder: @unchecked Sendable {
         }
     }
 
-    /// Length-prefixed sample → Annex-B, with parameter sets on keyframes.
-    static func accessUnit(from sampleBuffer: CMSampleBuffer) throws -> (Data, Bool) {
-        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
-            as? [[CFString: Any]]
-        let notSync = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false
-        let isKeyframe = !notSync
+    /// Length-prefixed sample → pre-framed Annex-B FRAME packet (20-byte header + AU),
+    /// with parameter sets on keyframes.
+    static func framedPacket(from sampleBuffer: CMSampleBuffer, ptsUs: UInt64) throws -> (Data, Bool) {
+        let isKeyframe = isKeyframeSample(sampleBuffer)
 
         guard let format = CMSampleBufferGetFormatDescription(sampleBuffer),
               let block = CMSampleBufferGetDataBuffer(sampleBuffer)
@@ -183,8 +194,9 @@ final class Encoder: @unchecked Sendable {
             format, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
             parameterSetCountOut: &setCount, nalUnitHeaderLengthOut: &nalLengthSize)
 
-        var parameterSets: [Data] = []
-        if isKeyframe {
+        var parameterSets: [UnsafeBufferPointer<UInt8>] = []
+        if isKeyframe, setCount > 0 {
+            parameterSets.reserveCapacity(setCount)
             // VPS, SPS, PPS in that order (indices 0, 1, 2).
             for index in 0..<setCount {
                 var pointer: UnsafePointer<UInt8>?
@@ -192,28 +204,85 @@ final class Encoder: @unchecked Sendable {
                 let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                     format, parameterSetIndex: index, parameterSetPointerOut: &pointer,
                     parameterSetSizeOut: &length, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                if status == noErr, let pointer { parameterSets.append(Data(bytes: pointer, count: length)) }
+                if status == noErr, let pointer {
+                    parameterSets.append(UnsafeBufferPointer(start: pointer, count: length))
+                }
             }
         }
 
         let total = CMBlockBufferGetDataLength(block)
+        let frameHeader = FrameHeader(ptsUs: ptsUs, isKeyframe: isKeyframe)
         var pointer: UnsafeMutablePointer<CChar>?
         if CMBlockBufferIsRangeContiguous(block, atOffset: 0, length: total),
            CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: nil,
                                        dataPointerOut: &pointer) == noErr,
            let pointer {
-            // Borrow the encoder's bytes; the conversion copies them once.
-            let borrowed = Data(bytesNoCopy: pointer, count: total, deallocator: .none)
-            let output = try AnnexB.fromLengthPrefixed(
-                borrowed, nalLengthSize: Int(nalLengthSize), parameterSets: parameterSets)
-            return (output, isKeyframe)
+            // Borrow the encoder's bytes; convert directly into the final framed packet.
+            var packet = try AnnexB.fromLengthPrefixed(
+                UnsafeRawBufferPointer(start: pointer, count: total),
+                nalLengthSize: Int(nalLengthSize),
+                parameterSets: parameterSets,
+                leadingReserve: FrameHeader.framedPrefixSize)
+            let auLength = packet.count - FrameHeader.framedPrefixSize
+            packet.withUnsafeMutableBytes { frameHeader.writeFramedPrefix(into: $0, accessUnitLength: auLength) }
+            return (packet, isKeyframe)
         }
+
+        if nalLengthSize == 4 {
+            let parameterBytes = parameterSets.reduce(0) { $0 + 4 + $1.count }
+            let auLength = parameterBytes + total
+            var packet = Data(count: FrameHeader.framedPrefixSize + auLength)
+            try packet.withUnsafeMutableBytes { outRaw in
+                frameHeader.writeFramedPrefix(into: outRaw, accessUnitLength: auLength)
+                guard let dstBase = outRaw.baseAddress else { return }
+                var writeOffset = FrameHeader.framedPrefixSize
+                for set in parameterSets {
+                    dstBase.advanced(by: writeOffset).storeBytes(of: UInt32(0x0000_0001).bigEndian, as: UInt32.self)
+                    writeOffset += 4
+                    if let src = set.baseAddress, set.count > 0 {
+                        memcpy(dstBase + writeOffset, src, set.count)
+                        writeOffset += set.count
+                    }
+                }
+                if total > 0 {
+                    _ = CMBlockBufferCopyDataBytes(
+                        block, atOffset: 0, dataLength: total, destination: dstBase + writeOffset)
+                    try AnnexB.convert4ByteLengthsInPlace(
+                        UnsafeMutableRawBufferPointer(start: dstBase + writeOffset, count: total))
+                }
+            }
+            return (packet, isKeyframe)
+        }
+
         var copy = Data(count: total)
-        copy.withUnsafeMutableBytes { raw in
-            _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: total, destination: raw.baseAddress!)
+        if total > 0 {
+            copy.withUnsafeMutableBytes { raw in
+                _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: total, destination: raw.baseAddress!)
+            }
         }
-        return (try AnnexB.fromLengthPrefixed(copy, nalLengthSize: Int(nalLengthSize), parameterSets: parameterSets),
-                isKeyframe)
+        var packet = try copy.withUnsafeBytes { raw in
+            try AnnexB.fromLengthPrefixed(
+                raw, nalLengthSize: Int(nalLengthSize), parameterSets: parameterSets,
+                leadingReserve: FrameHeader.framedPrefixSize)
+        }
+        let auLength = packet.count - FrameHeader.framedPrefixSize
+        packet.withUnsafeMutableBytes { frameHeader.writeFramedPrefix(into: $0, accessUnitLength: auLength) }
+        return (packet, isKeyframe)
+    }
+
+    private static func isKeyframeSample(_ sampleBuffer: CMSampleBuffer) -> Bool {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
+              CFArrayGetCount(attachments) > 0,
+              let rawDict = CFArrayGetValueAtIndex(attachments, 0)
+        else { return true }
+        let dict = unsafeBitCast(rawDict, to: CFDictionary.self)
+        let key = Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque()
+        guard let value = CFDictionaryGetValue(dict, key) else { return true }
+        let cfValue = unsafeBitCast(value, to: CFTypeRef.self)
+        if CFGetTypeID(cfValue) == CFBooleanGetTypeID() {
+            return !CFBooleanGetValue(unsafeBitCast(cfValue, to: CFBoolean.self))
+        }
+        return true
     }
 
     private func set(_ key: CFString, _ value: Any) {

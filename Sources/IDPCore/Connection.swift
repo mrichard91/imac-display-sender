@@ -17,7 +17,7 @@ public final class Connection: @unchecked Sendable {
         public var pingInterval: TimeInterval = 1.0
         public var rttWindow = 5
         public var connectTimeoutSeconds = 5
-        public var tick: TimeInterval = 0.1
+        public var tick: TimeInterval = 0.05
 
         public init() {}
     }
@@ -49,8 +49,12 @@ public final class Connection: @unchecked Sendable {
 
     private var speedTest: SpeedTest?
     private var nextTestId: UInt32 = 1
+    private enum HeldFrame {
+        case split(FrameHeader, Data)
+        case framed(Data)
+    }
     /// FRAMEs produced while a speed test runs: never dropped (§8), sent after it.
-    private var heldFrames: [(FrameHeader, Data)] = []
+    private var heldFrames: [HeldFrame] = []
 
     private struct SharedState {
         var pendingFrames = 0
@@ -83,6 +87,10 @@ public final class Connection: @unchecked Sendable {
     public func start() {
         queue.async { [self] in
             guard state == .idle else { return }
+            guard port > 0 else {
+                finish(.network("invalid port 0"), goodbye: nil)
+                return
+            }
             state = .connecting
             Log.info(.net, "connecting to \(host):\(port)")
             nw.stateUpdateHandler = { [weak self] in self?.handleState($0) }
@@ -104,6 +112,11 @@ public final class Connection: @unchecked Sendable {
     /// Captures must be skipped while this is true (§6.9).
     public var isSpeedTestRunning: Bool { shared.value.speedTestRunning }
 
+    /// Snapshot of backpressure state under a single lock acquisition.
+    public func pipelineStatus() -> (pendingFrames: Int, isSpeedTestRunning: Bool) {
+        shared.withLock { ($0.pendingFrames, $0.speedTestRunning) }
+    }
+
     /// Sends a control message.
     public func send(_ message: Message) {
         let data = message.encode()
@@ -123,9 +136,26 @@ public final class Connection: @unchecked Sendable {
                 return
             }
             if speedTest != nil {
-                heldFrames.append((header, accessUnit))
+                heldFrames.append(.split(header, accessUnit))
             } else {
                 writeFrame(header, accessUnit)
+            }
+        }
+    }
+
+    /// Sends a pre-framed FRAME packet (20-byte MessageHeader+FrameHeader + AU)
+    /// in a single write and completion callback.
+    public func sendFramedFrame(_ packet: Data) {
+        shared.withLock { $0.pendingFrames += 1 }
+        queue.async { [self] in
+            guard state == .ready else {
+                shared.withLock { $0.pendingFrames -= 1 }
+                return
+            }
+            if speedTest != nil {
+                heldFrames.append(.framed(packet))
+            } else {
+                writeFramedPacket(packet)
             }
         }
     }
@@ -340,6 +370,15 @@ public final class Connection: @unchecked Sendable {
         }
     }
 
+    private func writeFramedPacket(_ packet: Data) {
+        let total = packet.count
+        write(packet) { [weak self] ok in
+            guard let self else { return }
+            self.shared.withLock { $0.pendingFrames = max(0, $0.pendingFrames - 1) }
+            if ok { self.bitrateMeter.record(bytes: total) }
+        }
+    }
+
     /// FRAMEs held by a speed test belong to the stream being stopped. They
     /// cannot be sent before STREAM_STOP (no FRAMEs during a test, §6.9) and
     /// must not follow it (§6.3), so they are dropped.
@@ -358,7 +397,12 @@ public final class Connection: @unchecked Sendable {
         let held = heldFrames
         heldFrames.removeAll()
         if !held.isEmpty { Log.debug(.speed, "sending \(held.count) frame(s) held during the test") }
-        for (header, accessUnit) in held { writeFrame(header, accessUnit) }
+        for frame in held {
+            switch frame {
+            case .split(let header, let accessUnit): writeFrame(header, accessUnit)
+            case .framed(let packet): writeFramedPacket(packet)
+            }
+        }
     }
 
     // MARK: Timers
