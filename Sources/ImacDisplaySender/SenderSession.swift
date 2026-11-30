@@ -32,6 +32,7 @@ final class SenderSession: ObservableObject {
     @Published private(set) var effectiveBitsPerSecond: Double = 0
     @Published private(set) var framesPerSecond: Double = 0
     @Published private(set) var framesSkipped = 0
+    @Published private(set) var receiverStats: Stats?
     @Published private(set) var targetKbps = BitratePolicy.defaultKbps
     @Published private(set) var streamSize: PixelSize?
     @Published private(set) var lastSpeedTest: SpeedTestReport?
@@ -49,7 +50,10 @@ final class SenderSession: ObservableObject {
     private var attempt = 0
     private var backoff = ReconnectBackoff()
     private var reconnectTask: Task<Void, Never>?
+    private var streamTask: Task<Void, Never>?
     private var statsTimer: Timer?
+    private var menuVisible = false
+    private var lastKeyframeRequestAt: TimeInterval = 0
     /// Name typed in the connect form, saved with the receiver once it answers.
     private var pendingLabel: String?
     /// From a speed test on the current connection; drives Auto bitrate.
@@ -158,6 +162,17 @@ final class SenderSession: ObservableObject {
         }
     }
 
+    func setMenuVisible(_ visible: Bool) {
+        menuVisible = visible
+        if visible {
+            refreshStats()
+            if phase == .streaming { startStatsTimer() }
+        } else {
+            statsTimer?.invalidate()
+            statsTimer = nil
+        }
+    }
+
     /// Quit / SIGTERM: say goodbye and give the socket a moment to flush it.
     func shutdown(completion: @escaping @MainActor () -> Void) {
         let wasConnected = connection != nil
@@ -196,9 +211,16 @@ final class SenderSession: ObservableObject {
         case .rttUpdated(let microseconds):
             rttMicroseconds = microseconds
         case .message(.keyframeRequest):
+            let now = Monotonic.seconds()
+            guard now - lastKeyframeRequestAt >= 0.5 else {
+                Log.debug(.session, "ignoring rate-limited KEYFRAME_REQUEST")
+                return
+            }
+            lastKeyframeRequestAt = now
             Log.debug(.session, "KEYFRAME_REQUEST")
             pipeline?.requestKeyframe()
         case .message(.stats(let stats)):
+            receiverStats = stats
             Log.debug(.session, "STATS stream \(stats.streamId): received \(stats.framesReceived), "
                 + "decoded \(stats.framesDecoded), dropped \(stats.framesDropped), "
                 + "decode \(stats.avgDecodeUs) us, queue \(stats.queueDepth)")
@@ -209,7 +231,9 @@ final class SenderSession: ObservableObject {
         }
     }
 
-    private func receivedHello(_ hello: Hello, on connection: Connection) {
+    private func receivedHello(_ rawHello: Hello, on connection: Connection) {
+        var hello = rawHello
+        hello.name = VirtualDisplaySpec.sanitizeDisplayText(rawHello.name)
         self.hello = hello
         backoff.reset()
         attempt = 0
@@ -241,12 +265,14 @@ final class SenderSession: ObservableObject {
         let display: VirtualDisplay
         let pipeline = StreamPipeline(connection: connection)
         let size: PixelSize
+        let refreshHz: Double
         do {
             display = try VirtualDisplay(hello: hello)
             self.display = display
             size = Self.clamp(display.currentPixelSize, to: hello)
+            refreshHz = display.spec.modes.first?.refreshHz ?? 60
             applyBitrate(mode: preferences.bitrateMode)
-            try pipeline.prepare(size: size, bitrateKbps: targetKbps)
+            try pipeline.prepare(size: size, bitrateKbps: targetKbps, expectedFps: Int(refreshHz.rounded()))
         } catch {
             fail(error.localizedDescription, retry: false)
             return
@@ -261,9 +287,12 @@ final class SenderSession: ObservableObject {
             }
         }
 
-        Task {
+        streamTask?.cancel()
+        streamTask = Task {
             do {
-                try await pipeline.startCapture(displayID: display.displayID, size: size)
+                try await pipeline.startCapture(displayID: display.displayID, size: size, refreshHz: refreshHz)
+            } catch is CancellationError {
+                return
             } catch {
                 guard pipeline === self.pipeline else { return }
                 // Retrying cannot fix a missing Screen Recording grant.
@@ -277,21 +306,44 @@ final class SenderSession: ObservableObject {
 
     private func beginStream(size: PixelSize) {
         guard let connection, let pipeline, let display else { return }
+        if let hello {
+            let current = Self.clamp(display.currentPixelSize, to: hello)
+            if current != size {
+                reconfigureBeforeStart(to: current)
+                return
+            }
+        }
         streamId += 1
+        let refreshHz = display.spec.modes.first?.refreshHz ?? 60
+        let fpsMhz = UInt32((refreshHz * 1_000).rounded())
         let start = StreamStart(
             hiDPI: Self.isHiDPI(display.displayID), widthPx: UInt32(size.width), heightPx: UInt32(size.height),
-            fpsMhz: 60_000, streamId: streamId)
+            fpsMhz: fpsMhz, streamId: streamId)
         connection.send(.streamStart(start))
         pipeline.resume()  // forces a keyframe first (§6.3)
         streamSize = size
         phase = .streaming
-        startStatsTimer()
+        if menuVisible { startStatsTimer() }
         Log.info(.session, "stream \(streamId) started at \(size), \(targetKbps / 1000) Mbit/s target")
+    }
 
-        // A mode change that landed while this stream was starting (e.g. macOS
-        // restoring the remembered mode) was not acted on; do it now (§7.2).
-        if let hello, Self.clamp(display.currentPixelSize, to: hello) != size {
-            displayModeChanged(to: display.currentPixelSize)
+    private func reconfigureBeforeStart(to size: PixelSize) {
+        guard let pipeline, let display else { return }
+        let refreshHz = display.spec.modes.first?.refreshHz ?? 60
+        streamTask?.cancel()
+        streamTask = Task {
+            do {
+                try pipeline.prepare(size: size, bitrateKbps: targetKbps, expectedFps: Int(refreshHz.rounded()))
+                try await pipeline.updateCapture(size: size, refreshHz: refreshHz)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard pipeline === self.pipeline else { return }
+                fail("Could not switch to \(size): \(error.localizedDescription)", retry: true)
+                return
+            }
+            guard pipeline === self.pipeline else { return }
+            beginStream(size: size)
         }
     }
 
@@ -299,20 +351,25 @@ final class SenderSession: ObservableObject {
     private func displayModeChanged(to newSize: PixelSize) {
         guard phase == .streaming else {
             // `beginStream` compares the display's current mode with what it
-            // started and comes back here if they differ.
+            // started and reconfigures if they differ.
             if phase == .startingStream { Log.info(.session, "mode change to \(newSize) deferred until the stream is up") }
             return
         }
-        guard let connection, let pipeline, let hello else { return }
+        guard let connection, let pipeline, let hello, let display else { return }
         let size = Self.clamp(newSize, to: hello)
+        let refreshHz = display.spec.modes.first?.refreshHz ?? 60
         phase = .startingStream
-        pipeline.pauseAndDrain()
-        connection.send(.streamStop(streamId: streamId))
-        Log.info(.session, "stream \(streamId) stopped for mode change")
-        Task {
+        streamTask?.cancel()
+        streamTask = Task {
+            await pipeline.pauseAndDrain()
+            guard pipeline === self.pipeline, !Task.isCancelled else { return }
+            connection.send(.streamStop(streamId: streamId))
+            Log.info(.session, "stream \(streamId) stopped for mode change")
             do {
-                try pipeline.prepare(size: size, bitrateKbps: targetKbps)
-                try await pipeline.updateCapture(size: size)
+                try pipeline.prepare(size: size, bitrateKbps: targetKbps, expectedFps: Int(refreshHz.rounded()))
+                try await pipeline.updateCapture(size: size, refreshHz: refreshHz)
+            } catch is CancellationError {
+                return
             } catch {
                 guard pipeline === self.pipeline else { return }
                 fail("Could not switch to \(size): \(error.localizedDescription)", retry: true)
@@ -326,7 +383,7 @@ final class SenderSession: ObservableObject {
     private func connectionClosed(_ reason: DisconnectReason) {
         connection = nil
         tearDown()
-        lastError = reason.description
+        lastError = Self.sanitizeErrorText(reason.description)
         if reason.isRetryable, preferences.autoReconnect, target != nil {
             scheduleReconnect()
         } else {
@@ -342,7 +399,7 @@ final class SenderSession: ObservableObject {
             connection.close(goodbye: .internalError, message: message)
         }
         tearDown()
-        lastError = message
+        lastError = Self.sanitizeErrorText(message)
         if retry, preferences.autoReconnect, target != nil {
             scheduleReconnect()
         } else {
@@ -353,6 +410,8 @@ final class SenderSession: ObservableObject {
     /// Releases the display first (windows come back within 2 s, §7.2), then
     /// stops capture and the encoder in the background.
     private func tearDown() {
+        streamTask?.cancel()
+        streamTask = nil
         pipeline?.prepareToStop()
         display?.release()
         display = nil
@@ -366,6 +425,8 @@ final class SenderSession: ObservableObject {
         link = nil
         rttMicroseconds = nil
         streamSize = nil
+        receiverStats = nil
+        lastKeyframeRequestAt = 0
         speedTestRunning = false
         effectiveBitsPerSecond = 0
         framesPerSecond = 0
@@ -398,6 +459,7 @@ final class SenderSession: ObservableObject {
     private func speedTestFinished(_ result: Result<SpeedTestReport, SpeedTestError>, on source: Connection) {
         guard source === connection else { return }
         speedTestRunning = false
+        pipeline?.notifySpeedTestEnded()
         switch result {
         case .success(let report):
             lastSpeedTest = report
@@ -454,5 +516,10 @@ final class SenderSession: ObservableObject {
     private static func isPermissionError(_ error: Error) -> Bool {
         if case CaptureError.permissionDenied = error { return true }
         return false
+    }
+
+    private static func sanitizeErrorText(_ text: String) -> String {
+        let cleaned = VirtualDisplaySpec.sanitizeDisplayText(text, maxLength: 256)
+        return cleaned.isEmpty ? "Connection closed" : cleaned
     }
 }

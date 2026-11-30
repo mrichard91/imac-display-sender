@@ -72,4 +72,12 @@ struct FramedReaderTests {
         let badPing = Data([0x06, 0, 0, 0, 0, 0, 0, 2, 0, 0])
         #expect(throws: ProtocolError.self) { try reader.feed(badPing) }
     }
+
+    @Test func rejectsOversizedControlMessageBeforeBuffering() {
+        var reader = FramedReader()
+        // HEARTBEAT claiming 1 MiB payload (> 65_573 control cap).
+        let oversizedHeartbeat = Data([0x03, 0, 0, 0, 0x00, 0x10, 0x00, 0x00])
+        #expect(throws: ProtocolError.self) { try reader.feed(oversizedHeartbeat) }
+        #expect(reader.bufferedByteCount == 0)
+    }
 }

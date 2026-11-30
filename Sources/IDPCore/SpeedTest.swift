@@ -136,7 +136,7 @@ final class SpeedTest {
         phase = .awaitingResult
         write(Message.speedTestEnd(SpeedTestEnd(testId: testId, bytesSent: bytesSent)).encode(), nil)
         Log.debug(.speed, "test \(testId): END sent after \(bytesSent) filler bytes; waiting for result")
-        schedule(after: TimeInterval(durationMs) / 1_000 + Self.resultGrace) { [weak self] in
+        schedule(after: Self.resultGrace) { [weak self] in
             guard let self, self.phase == .awaitingResult else { return }
             Log.warn(.speed, "test \(self.testId): no SPEED_TEST_RESULT in time")
             self.finish(.failure(.timeout))

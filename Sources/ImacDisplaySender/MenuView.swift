@@ -53,9 +53,13 @@ struct MenuView: View {
         }
         .padding(14)
         .frame(width: 360)
+        .onAppear { session.setMenuVisible(true) }
         // The panel keeps its view between openings: start each one without
-        // a half-filled form.
-        .onDisappear { panel.showingConnect = false }
+        // a half-filled form, and pause UI stats polling while hidden.
+        .onDisappear {
+            panel.showingConnect = false
+            session.setMenuVisible(false)
+        }
     }
 }
 
@@ -103,7 +107,9 @@ private struct StatsSection: View {
             }
             row("Bitrate", String(format: "%.1f / %.0f Mbit/s",
                                   session.effectiveBitsPerSecond / 1_000_000, Double(session.targetKbps) / 1_000))
-            row("Frames", String(format: "%.0f fps · %d skipped", session.framesPerSecond, session.framesSkipped))
+            let rxDropText = (session.receiverStats?.framesDropped ?? 0) > 0
+                ? " · \(session.receiverStats!.framesDropped) rx dropped" : ""
+            row("Frames", String(format: "%.0f fps · %d skipped%@", session.framesPerSecond, session.framesSkipped, rxDropText))
         }
         .font(.callout)
     }

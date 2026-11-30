@@ -48,6 +48,24 @@ struct AnnexBTests {
         let stream = Data([0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x26, 0x01])
         #expect(AnnexB.nalUnits(in: stream) == [Data([0x40, 0x01]), Data([0x26, 0x01])])
     }
+
+    @Test func leadingReserveAndInPlaceConversionProduceFramedPacket() throws {
+        let slice = Data([0x26, 0x01, 0xAA, 0xBB])
+        let hvcc = Data([0, 0, 0, 4]) + slice
+        let header = FrameHeader(ptsUs: 123_456, isKeyframe: true)
+
+        var packet = try hvcc.withUnsafeBytes { raw in
+            try AnnexB.fromLengthPrefixed(
+                raw, nalLengthSize: 4, parameterSets: [], leadingReserve: FrameHeader.framedPrefixSize)
+        }
+        let auLen = packet.count - FrameHeader.framedPrefixSize
+        packet.withUnsafeMutableBytes { header.writeFramedPrefix(into: $0, accessUnitLength: auLen) }
+        #expect(packet == header.messagePrefix(accessUnitLength: auLen) + AnnexB.startCode + slice)
+
+        var mutableHvcc = hvcc
+        try mutableHvcc.withUnsafeMutableBytes { try AnnexB.convert4ByteLengthsInPlace($0) }
+        #expect(mutableHvcc == AnnexB.startCode + slice)
+    }
 }
 
 @Suite("Bitrate policy")
@@ -114,6 +132,14 @@ struct HelperTests {
         let fallback = VirtualDisplaySpec(hello: unknownSize)
         #expect(abs(fallback.widthMillimeters - 5120 * 25.4 / 110) < 0.001)
         #expect(VirtualDisplaySpec.serialNumber(displayId: 0) == 1)
+
+        var bad = hello
+        bad.panelWidthPx = 0
+        #expect(VirtualDisplaySpec.geometryError(for: bad) != nil)
+        bad.panelWidthPx = 32_768
+        #expect(VirtualDisplaySpec.geometryError(for: bad) != nil)
+        #expect(VirtualDisplaySpec.geometryError(for: hello) == nil)
+        #expect(VirtualDisplaySpec.sanitizeDisplayText("  iMac\u{202E}\u{0007}\n  ") == "iMac")
     }
 }
 

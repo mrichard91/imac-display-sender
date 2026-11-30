@@ -18,38 +18,61 @@ enum CaptureError: LocalizedError {
     }
 }
 
-/// ScreenCaptureKit stream of one display, NV12 at up to 60 fps (PLAN S3).
+/// ScreenCaptureKit stream of one display, NV12 at up to `refreshHz` (PLAN S3).
 /// Frames arrive on a private queue only when content changes.
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let queue = DispatchQueue(label: "idp.capture", qos: .userInteractive)
     private let onFrame: (CMSampleBuffer) -> Void
     private let onStop: (Error) -> Void
-    private var stream: SCStream?
+    private let state = Locked(State())
+
+    private struct State {
+        var stream: SCStream?
+        var stopped = false
+    }
 
     init(onFrame: @escaping (CMSampleBuffer) -> Void, onStop: @escaping (Error) -> Void) {
         self.onFrame = onFrame
         self.onStop = onStop
     }
 
-    func start(displayID: CGDirectDisplayID, size: PixelSize) async throws {
+    func start(displayID: CGDirectDisplayID, size: PixelSize, refreshHz: Double) async throws {
         let display = try await Self.findDisplay(displayID)
+        try Task.checkCancellation()
+        if state.value.stopped { throw CancellationError() }
+
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        let stream = SCStream(filter: filter, configuration: Self.configuration(size: size), delegate: self)
+        let stream = SCStream(
+            filter: filter, configuration: Self.configuration(size: size, refreshHz: refreshHz), delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         try await stream.startCapture()
-        self.stream = stream
+
+        let accepted = state.withLock { state -> Bool in
+            guard !state.stopped, !Task.isCancelled else { return false }
+            state.stream = stream
+            return true
+        }
+        guard accepted else {
+            try? await stream.stopCapture()
+            throw CancellationError()
+        }
         Log.info(.capture, "capturing display \(displayID) at \(size)")
     }
 
     /// Changes the output size in place (after a display mode change).
-    func update(size: PixelSize) async throws {
-        try await stream?.updateConfiguration(Self.configuration(size: size))
+    func update(size: PixelSize, refreshHz: Double) async throws {
+        guard let stream = state.value.stream else { return }
+        try await stream.updateConfiguration(Self.configuration(size: size, refreshHz: refreshHz))
         Log.info(.capture, "capture size now \(size)")
     }
 
     func stop() async {
+        let stream = state.withLock { state -> SCStream? in
+            state.stopped = true
+            defer { state.stream = nil }
+            return state.stream
+        }
         guard let stream else { return }
-        self.stream = nil
         do {
             try await stream.stopCapture()
         } catch {
@@ -67,7 +90,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        guard stream === self.stream else { return }
+        guard stream === state.value.stream else { return }
         // The owner decides whether this is a failure (it is not during teardown).
         Log.debug(.capture, "stream stopped: \(error.localizedDescription)")
         onStop(error)
@@ -75,14 +98,16 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
 
     // MARK: Helpers
 
-    private static func configuration(size: PixelSize) -> SCStreamConfiguration {
+    private static func configuration(size: PixelSize, refreshHz: Double) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.width = size.width
         configuration.height = size.height
         // NV12 video range: VideoToolbox encodes it without conversion.
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-        configuration.queueDepth = 3
+        let fps = max(24, min(120, Int32(refreshHz.rounded())))
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: fps)
+        // 4 surfaces leave headroom for StreamPipeline's retained `latestImage` + VideoToolbox.
+        configuration.queueDepth = 4
         configuration.showsCursor = true
         configuration.capturesAudio = false
         return configuration

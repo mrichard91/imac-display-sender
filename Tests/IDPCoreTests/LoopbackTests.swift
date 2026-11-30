@@ -353,4 +353,32 @@ struct LoopbackTests {
         }
         #expect(reason.isRetryable)
     }
+
+    @Test func sendFramedFrameAndRejectPortZero() async throws {
+        let zeroPort = Connection(host: "127.0.0.1", port: 0)
+        let zeroRecorder = EventRecorder(zeroPort)
+        zeroPort.start()
+        let zeroReason = try await zeroRecorder.wait { if case .closed(let r) = $0 { r } else { nil } }
+        guard case .network = zeroReason else {
+            Issue.record("expected network error for port 0, got \(zeroReason)")
+            return
+        }
+
+        let receiver = try FakeReceiver()
+        defer { receiver.stop() }
+        let port = try await receiver.start()
+        let connection = Connection(host: "127.0.0.1", port: port, configuration: fastConfiguration())
+        let recorder = EventRecorder(connection)
+        connection.start()
+        _ = try await recorder.wait { if case .hello(let h) = $0 { h } else { nil } }
+
+        let au = Data([0, 0, 0, 1, 0x40])
+        let header = FrameHeader(ptsUs: 42, isKeyframe: true)
+        var packet = header.messagePrefix(accessUnitLength: au.count)
+        packet.append(au)
+        connection.sendFramedFrame(packet)
+        #expect(try await eventually { receiver.records.contains(.message(MessageType.frame.rawValue)) })
+        #expect(try await eventually { connection.pendingFrames == 0 })
+        connection.close()
+    }
 }

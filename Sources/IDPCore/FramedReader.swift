@@ -45,6 +45,14 @@ public struct FramedReader {
                     skipRemaining = Int(next.length) - available
                     continue
                 }
+                if let type = next.messageType,
+                   type != .frame, type != .speedTestData,
+                   next.length > MessageHeader.maxControlPayloadLength {
+                    throw ProtocolError.wrongPayloadLength(
+                        type: next.type,
+                        expected: Int(MessageHeader.maxControlPayloadLength),
+                        actual: Int(next.length))
+                }
                 header = next
             }
 

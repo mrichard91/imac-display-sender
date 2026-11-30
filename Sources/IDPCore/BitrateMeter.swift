@@ -22,9 +22,10 @@ public final class BitrateMeter: @unchecked Sendable {
     public func record(bytes: Int) {
         lock.lock()
         defer { lock.unlock() }
-        samples.append((clock(), bytes))
+        let now = clock()
+        samples.append((now, bytes))
         bytesInWindow += bytes
-        prune(now: clock())
+        prune(now: now)
     }
 
     public var bitsPerSecond: Double {

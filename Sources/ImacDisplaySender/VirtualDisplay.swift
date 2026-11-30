@@ -13,10 +13,12 @@ struct PixelSize: Equatable, CustomStringConvertible {
 
 enum VirtualDisplayError: LocalizedError {
     case unavailable(String)
+    case invalidGeometry(String)
 
     var errorDescription: String? {
         switch self {
         case .unavailable(let reason): return "Virtual displays are unavailable: \(reason)"
+        case .invalidGeometry(let reason): return "Invalid display geometry from receiver: \(reason)"
         }
     }
 }
@@ -39,6 +41,9 @@ final class VirtualDisplay {
     private let callbackBox = CallbackBox()
 
     init(hello: Hello) throws {
+        if let reason = VirtualDisplaySpec.geometryError(for: hello) {
+            throw VirtualDisplayError.invalidGeometry(reason)
+        }
         if let reason = IDPVirtualDisplay.unavailabilityReason() {
             throw VirtualDisplayError.unavailable(reason)
         }
@@ -68,15 +73,20 @@ final class VirtualDisplay {
         callbackBox.owner = self
 
         CGDisplayRegisterReconfigurationCallback(Self.reconfigurationCallback, Unmanaged.passUnretained(box).toOpaque())
+        callbackBox.markRegistered()
         Log.info(.display, "created display \(displayID) \"\(spec.name)\" max \(spec.maxPixelsWide)x\(spec.maxPixelsHigh), "
             + "vendor 0x\(String(spec.vendorID, radix: 16)) product 0x\(String(spec.productID, radix: 16)) "
             + "serial 0x\(String(spec.serialNumber, radix: 16)), now \(currentPixelSize)")
     }
 
+    deinit {
+        callbackBox.unregister(callback: Self.reconfigurationCallback)
+    }
+
     /// Removes the display; macOS moves windows back within ~2 s. Idempotent.
     func release() {
         guard let bridge else { return }
-        CGDisplayRemoveReconfigurationCallback(Self.reconfigurationCallback, Unmanaged.passUnretained(callbackBox).toOpaque())
+        callbackBox.unregister(callback: Self.reconfigurationCallback)
         callbackBox.owner = nil
         bridge.invalidate()
         self.bridge = nil
@@ -100,7 +110,7 @@ final class VirtualDisplay {
         onModeChange?(size)
     }
 
-    private static let reconfigurationCallback: CGDisplayReconfigurationCallBack = { display, flags, userInfo in
+    nonisolated private static let reconfigurationCallback: CGDisplayReconfigurationCallBack = { display, flags, userInfo in
         guard let userInfo, !flags.contains(.beginConfigurationFlag) else { return }
         let box = Unmanaged<CallbackBox>.fromOpaque(userInfo).takeUnretainedValue()
         DispatchQueue.main.async {
@@ -112,7 +122,26 @@ final class VirtualDisplay {
     }
 }
 
-/// Lets C callbacks reach the display without retaining it.
+/// Lets C callbacks reach the display without retaining it, and guarantees the
+/// reconfiguration callback is unregistered at most once (on `release` or `deinit`).
 private final class CallbackBox: @unchecked Sendable {
     weak var owner: VirtualDisplay?
+    private let lock = NSLock()
+    private var registered = false
+
+    func markRegistered() {
+        lock.lock()
+        registered = true
+        lock.unlock()
+    }
+
+    func unregister(callback: CGDisplayReconfigurationCallBack) {
+        lock.lock()
+        let wasRegistered = registered
+        registered = false
+        lock.unlock()
+        if wasRegistered {
+            CGDisplayRemoveReconfigurationCallback(callback, Unmanaged.passUnretained(self).toOpaque())
+        }
+    }
 }

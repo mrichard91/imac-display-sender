@@ -14,13 +14,13 @@ final class StreamPipeline: @unchecked Sendable {
     static let maxPendingFrames = 2
 
     private let connection: Connection
-    private var capture: Capture?
     private let state = Locked(State())
     /// Held across the decide-and-submit step so `pauseAndDrain` cannot slip
     /// between a frame being accepted and it reaching the encoder.
     private let submitLock = NSLock()
 
     private struct State {
+        var capture: Capture?
         var encoder: Encoder?
         var active = false
         /// Teardown has begun: capture errors from here on are expected.
@@ -29,6 +29,7 @@ final class StreamPipeline: @unchecked Sendable {
         /// A forced keyframe is in the encoder. Nothing else is submitted until
         /// it is out, so no delta frame can overtake it (§6.3, §6.4).
         var keyframeInFlight = false
+        var repeatPending = false
         /// Presentation times handed to VideoToolbox must strictly increase.
         var lastSubmittedPts: CMTime?
         var framesSkipped = 0
@@ -38,6 +39,7 @@ final class StreamPipeline: @unchecked Sendable {
     }
 
     private let repeatQueue = DispatchQueue(label: "idp.pipeline.repeat", qos: .userInteractive)
+    private let lifecycleQueue = DispatchQueue(label: "idp.pipeline.lifecycle", qos: .userInitiated)
 
     /// Called on the capture queue when ScreenCaptureKit stops on its own.
     var onCaptureStopped: ((Error) -> Void)?
@@ -50,11 +52,11 @@ final class StreamPipeline: @unchecked Sendable {
 
     /// Creates the encoder for `size`. Frames flow once `resume()` is called;
     /// the caller sends STREAM_START in between.
-    func prepare(size: PixelSize, bitrateKbps: UInt32) throws {
+    func prepare(size: PixelSize, bitrateKbps: UInt32, expectedFps: Int = 60) throws {
         let connection = self.connection
         let encoder = try Encoder(
-            size: size, bitrateKbps: bitrateKbps,
-            onOutput: { header, accessUnit in connection.sendFrame(header: header, accessUnit: accessUnit) },
+            size: size, bitrateKbps: bitrateKbps, expectedFps: expectedFps,
+            onOutput: { packet in connection.sendFramedFrame(packet) },
             onForcedKeyframe: { [weak self] encoder, delivered in
                 self?.forcedKeyframeDone(by: encoder, delivered: delivered)
             })
@@ -69,48 +71,81 @@ final class StreamPipeline: @unchecked Sendable {
         old?.invalidate()
     }
 
-    func startCapture(displayID: CGDirectDisplayID, size: PixelSize) async throws {
+    func startCapture(displayID: CGDirectDisplayID, size: PixelSize, refreshHz: Double) async throws {
         let capture = Capture(
             onFrame: { [weak self] sample in self?.handle(sample) },
             onStop: { [weak self] error in
                 guard let self, !self.state.value.stopping else { return }
                 self.onCaptureStopped?(error)
             })
-        self.capture = capture
-        try await capture.start(displayID: displayID, size: size)
+        let installed = state.withLock { state -> Bool in
+            guard !state.stopping else { return false }
+            state.capture = capture
+            return true
+        }
+        guard installed else { throw CancellationError() }
+        try await capture.start(displayID: displayID, size: size, refreshHz: refreshHz)
     }
 
-    func updateCapture(size: PixelSize) async throws {
-        try await capture?.update(size: size)
+    func updateCapture(size: PixelSize, refreshHz: Double) async throws {
+        guard let capture = state.value.capture else { return }
+        try await capture.update(size: size, refreshHz: refreshHz)
     }
 
     /// Start passing frames to the encoder; the first one is a keyframe.
     func resume() {
-        state.withLock {
-            $0.active = true
-            $0.forceKeyframe = true
+        let shouldSchedule = state.withLock { state -> Bool in
+            state.active = true
+            state.forceKeyframe = true
+            if state.repeatPending { return false }
+            state.repeatPending = true
+            return true
         }
-        encodeLatestImage()
+        if shouldSchedule { encodeLatestImage() }
     }
 
-    /// Stop passing frames and wait until every frame already submitted to the
-    /// encoder has been handed to the connection, so nothing from this stream
-    /// can follow a STREAM_STOP sent afterwards.
-    func pauseAndDrain() {
+    /// Stop passing frames and wait off the caller's thread until every frame
+    /// already submitted to the encoder has been handed to the connection, so
+    /// nothing from this stream can follow a STREAM_STOP sent afterwards.
+    func pauseAndDrain() async {
+        guard let encoder = deactivateAndCurrentEncoder() else { return }
+        await withCheckedContinuation { continuation in
+            lifecycleQueue.async {
+                encoder.flush()
+                continuation.resume()
+            }
+        }
+    }
+
+    private func deactivateAndCurrentEncoder() -> Encoder? {
         submitLock.lock()
-        let encoder = state.withLock { state -> Encoder? in
+        defer { submitLock.unlock() }
+        return state.withLock { state -> Encoder? in
             state.active = false
             return state.encoder
         }
-        submitLock.unlock()
-        encoder?.flush()
     }
 
     /// The next frame sent is a keyframe; if the screen is idle, the latest
     /// image is re-encoded now so the receiver is not left waiting.
     func requestKeyframe() {
-        state.withLock { $0.forceKeyframe = true }
-        encodeLatestImage()
+        let shouldSchedule = state.withLock { state -> Bool in
+            state.forceKeyframe = true
+            if state.repeatPending { return false }
+            state.repeatPending = true
+            return true
+        }
+        if shouldSchedule { encodeLatestImage() }
+    }
+
+    /// Called when a speed test finishes so any deferred keyframe retries immediately.
+    func notifySpeedTestEnded() {
+        let shouldSchedule = state.withLock { state -> Bool in
+            guard state.active, state.forceKeyframe, !state.repeatPending else { return false }
+            state.repeatPending = true
+            return true
+        }
+        if shouldSchedule { encodeLatestImage() }
     }
 
     func setBitrate(kbps: UInt32) {
@@ -126,15 +161,24 @@ final class StreamPipeline: @unchecked Sendable {
     /// Tears everything down. Safe to call more than once.
     func stop() async {
         prepareToStop()
-        let encoder = state.withLock { state -> Encoder? in
+        let (encoder, capture) = state.withLock { state -> (Encoder?, Capture?) in
             state.active = false
             state.latestImage = nil
-            defer { state.encoder = nil }
-            return state.encoder
+            defer {
+                state.encoder = nil
+                state.capture = nil
+            }
+            return (state.encoder, state.capture)
         }
-        encoder?.invalidate()
+        if let encoder {
+            await withCheckedContinuation { continuation in
+                lifecycleQueue.async {
+                    encoder.invalidate()
+                    continuation.resume()
+                }
+            }
+        }
         await capture?.stop()
-        capture = nil
     }
 
     /// Encoder thread. A forced keyframe that did not come out (dropped,
@@ -153,7 +197,6 @@ final class StreamPipeline: @unchecked Sendable {
     /// Capture queue.
     private func handle(_ sample: CMSampleBuffer) {
         guard let image = CMSampleBufferGetImageBuffer(sample) else { return }
-        state.withLock { $0.latestImage = image }
         submit(image, presentationTime: CMSampleBufferGetPresentationTimeStamp(sample), isRepeat: false)
     }
 
@@ -161,11 +204,24 @@ final class StreamPipeline: @unchecked Sendable {
     /// link is backed up or a speed test runs (up to ~10 s).
     private func encodeLatestImage(attempt: Int = 0) {
         repeatQueue.asyncAfter(deadline: .now() + (attempt == 0 ? 0 : 0.05)) { [weak self] in
-            guard let self, let image = self.state.value.latestImage else { return }
+            guard let self else { return }
+            guard let image = self.state.withLock({ state -> CVImageBuffer? in
+                guard state.active, state.forceKeyframe else {
+                    state.repeatPending = false
+                    return nil
+                }
+                guard let latest = state.latestImage else {
+                    state.repeatPending = false
+                    return nil
+                }
+                return latest
+            }) else { return }
             // Stamped "now"; `submit` moves it past the last submitted frame if needed.
             let now = CMClockGetTime(CMClockGetHostTimeClock())
             if self.submit(image, presentationTime: now, isRepeat: true) == .deferred, attempt < 200 {
                 self.encodeLatestImage(attempt: attempt + 1)
+            } else {
+                self.state.withLock { $0.repeatPending = false }
             }
         }
     }
@@ -177,13 +233,17 @@ final class StreamPipeline: @unchecked Sendable {
         submitLock.lock()
         defer { submitLock.unlock() }
         var result = SubmitResult.skipped
+        let status = connection.pipelineStatus()
         let decision = state.withLock { state -> (Encoder, Bool, CMTime)? in
+            if !isRepeat {
+                state.latestImage = image
+            }
             guard state.active, let encoder = state.encoder else { return nil }
             // A repeat only exists to deliver a pending keyframe.
             if isRepeat && !state.forceKeyframe { return nil }
             // Skip before the encoder, never after it (§8); also during speed tests (§6.9).
-            let backlog = connection.pendingFrames + encoder.inFlight
-            if connection.isSpeedTestRunning || backlog > Self.maxPendingFrames || state.keyframeInFlight {
+            let backlog = status.pendingFrames + encoder.inFlight
+            if status.isSpeedTestRunning || backlog > Self.maxPendingFrames || state.keyframeInFlight {
                 if isRepeat { result = .deferred } else { state.framesSkipped += 1 }
                 return nil
             }
